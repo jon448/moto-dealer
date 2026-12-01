@@ -1,0 +1,22 @@
+{
+  "short_name": "MotoDeal",
+  "name": "MotoDeal",
+  "icons": [
+    {
+      "src": "/icons/motodeal-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/motodeal-512.png",
+      "type": "image/png",
+      "sizes": "512x512",
+      "purpose": "any"
+    }
+  ],
+  "start_url": ".",
+  "display": "standalone",
+  "theme_color": "#f20c18",
+  "background_color": "#ffffff"
+}
