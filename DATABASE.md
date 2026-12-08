@@ -23,6 +23,8 @@ Foto dicari saat kartu motor terlihat, lalu URL, atribusi, dan lisensinya disimp
 
 Backend menyinkronkan data dari NHTSA vPIC bila database kosong atau sinkronisasi terakhir lebih lama dari 24 jam. Jika sumber eksternal sedang tidak tersedia, backend dapat menyajikan data API yang tersimpan sebelumnya dan menandainya sebagai data lama.
 
+MySQL bersifat opsional. Jika variabel MySQL tidak disetel, backend tetap melayani katalog dengan mengambil model tahun 2024 dari NHTSA vPIC dan menyimpannya sementara di memori. Cache memori akan hilang saat proses dimulai ulang.
+
 ## Deployment
 
 ### Railway
@@ -51,7 +53,7 @@ Jangan menyimpan kredensial MySQL dalam variabel `VITE_*` karena nilainya akan m
 
 Deplexo juga dapat memakai Dockerfile proyek ini. File `deplexo.yaml` mengatur deployment sebagai web app pada port `3000`; Deplexo menyediakan `PORT`, dan server mengikat ke `0.0.0.0`. Web dan API tersedia dari domain HTTPS aplikasi yang sama.
 
-Dokumentasi Deplexo yang tersedia menjelaskan deployment container dan persistent volume, tetapi tidak menunjukkan layanan MySQL terkelola. Siapkan MySQL yang dapat diakses dari aplikasi, lalu isi variabel runtime berikut di Deplexo:
+Dokumentasi Deplexo yang tersedia menjelaskan deployment container dan persistent volume, tetapi tidak menunjukkan layanan MySQL terkelola. Jika ingin menyimpan cache secara persisten, siapkan MySQL yang dapat diakses dari aplikasi, lalu isi variabel runtime berikut di Deplexo:
 
 - `DB_HOST`
 - `DB_PORT`
@@ -60,5 +62,7 @@ Dokumentasi Deplexo yang tersedia menjelaskan deployment container dan persisten
 - `DB_NAME`
 
 Jangan gunakan `localhost` untuk `DB_HOST` kecuali MySQL berjalan di container yang sama. Setelah koneksi database tersedia, backend membuat tabel katalog saat mulai.
+
+Tanpa MySQL, biarkan variabel `DB_*` dan `MYSQL*` tidak disetel. API akan mengambil katalog dari NHTSA dan menggunakan cache dalam memori.
 
 Untuk APK Android, gunakan domain HTTPS aplikasi Deplexo sebagai `VITE_API_URL` saat build lokal, lalu jalankan `npm run build` dan `npx cap sync android` seperti pada langkah Railway di atas.

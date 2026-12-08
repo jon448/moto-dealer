@@ -28,15 +28,45 @@ const MOTOR_IMAGE_OVERRIDES = {
 };
 const COMMONS_API_URL = "https://commons.wikimedia.org/w/api.php";
 
-const pool = mysql.createPool({
-  host: process.env.DB_HOST || process.env.MYSQLHOST || "127.0.0.1",
-  port: Number(process.env.DB_PORT || process.env.MYSQLPORT || 3306),
-  user: process.env.DB_USER || process.env.MYSQLUSER || "root",
-  password: process.env.DB_PASSWORD || process.env.MYSQLPASSWORD || "",
-  database: process.env.DB_NAME || process.env.MYSQLDATABASE || "motodeal_db",
-  waitForConnections: true,
-  connectionLimit: 10,
-});
+const readDatabaseSetting = (value) =>
+  typeof value === "string" && value.trim() ? value.trim() : undefined;
+const databaseSettings = {
+  host: readDatabaseSetting(process.env.DB_HOST || process.env.MYSQLHOST),
+  port: readDatabaseSetting(process.env.DB_PORT || process.env.MYSQLPORT),
+  user: readDatabaseSetting(process.env.DB_USER || process.env.MYSQLUSER),
+  password: process.env.DB_PASSWORD ?? process.env.MYSQLPASSWORD ?? "",
+  database: readDatabaseSetting(process.env.DB_NAME || process.env.MYSQLDATABASE),
+};
+const hasDatabaseSettings = Boolean(
+  databaseSettings.host ||
+    databaseSettings.port ||
+    databaseSettings.user ||
+    databaseSettings.database,
+);
+
+if (
+  hasDatabaseSettings &&
+  (!databaseSettings.host || !databaseSettings.user || !databaseSettings.database)
+) {
+  throw new Error("DB_HOST, DB_USER, and DB_NAME must all be configured to enable MySQL.");
+}
+
+const pool = hasDatabaseSettings
+  ? mysql.createPool({
+      host: databaseSettings.host,
+      port: Number(databaseSettings.port || 3306),
+      user: databaseSettings.user,
+      password: databaseSettings.password || "",
+      database: databaseSettings.database,
+      waitForConnections: true,
+      connectionLimit: 10,
+    })
+  : null;
+
+let memoryModels = null;
+let memorySyncedAt = 0;
+let memorySyncPromise = null;
+const memoryImageCache = new Map();
 
 const setCorsHeaders = (response) => {
   response.setHeader("Access-Control-Allow-Origin", "*");
@@ -171,7 +201,7 @@ const getCachedModels = async () => {
   return rows;
 };
 
-const syncModelsFromNhtsa = async () => {
+const fetchModelsFromNhtsa = async () => {
   const responses = await Promise.all(
     MOTOR_MAKES.map(async (make) => {
       const url = `${MOTOR_API_BASE}/make/${encodeURIComponent(make.toLowerCase())}/modelyear/${MODEL_YEAR}/vehicletype/motorcycle?format=json`;
@@ -205,15 +235,33 @@ const syncModelsFromNhtsa = async () => {
   }
 
   const syncedAt = new Date();
-  const values = models.flatMap((model) => [
-    model.Make_ID,
-    model.Model_ID,
-    model.Make_Name,
-    model.Model_Name,
-    MODEL_YEAR,
-    model.VehicleTypeName || "Motorcycle",
-    "NHTSA vPIC",
+  return models.map((model) => ({
+    makeId: model.Make_ID,
+    id: model.Model_ID,
+    brand: model.Make_Name,
+    name: model.Model_Name,
+    year: MODEL_YEAR,
+    category: model.VehicleTypeName || "Motorcycle",
+    source: "NHTSA vPIC",
     syncedAt,
+    imageUrl: null,
+    imageSourceUrl: null,
+    imageCredit: null,
+    imageLicense: null,
+  }));
+};
+
+const syncModelsFromNhtsa = async () => {
+  const models = await fetchModelsFromNhtsa();
+  const values = models.flatMap((model) => [
+    model.makeId,
+    model.id,
+    model.brand,
+    model.name,
+    model.year,
+    model.category,
+    model.source,
+    model.syncedAt,
   ]);
   const valueGroups = models.map(() => "(?, ?, ?, ?, ?, ?, ?, ?)").join(", ");
   const connection = await pool.getConnection();
@@ -381,6 +429,48 @@ const findCommonsImage = async (model) => {
 };
 
 const getMotorImage = async (makeId, modelId) => {
+  if (!pool) {
+    const cacheKey = `${makeId}:${modelId}`;
+    const cachedImage = memoryImageCache.get(cacheKey);
+    if (cachedImage && Date.now() - cachedImage.checkedAt < IMAGE_CACHE_MAX_AGE_MS) {
+      return cachedImage.result;
+    }
+
+    const { motors } = await getMotors();
+    const model = motors.find(
+      (motor) => motor.makeId === makeId && motor.id === modelId,
+    );
+    if (!model) return null;
+
+    const imageOverride =
+      MOTOR_IMAGE_OVERRIDES[
+        `${model.brand.trim().toUpperCase()}:${model.name.trim().toUpperCase()}`
+      ];
+    let result;
+    if (imageOverride) {
+      result = {
+        image: imageOverride.imageUrl,
+        imageSourceUrl: imageOverride.sourceUrl,
+        imageCredit: imageOverride.credit,
+        imageLicense: imageOverride.license,
+      };
+    } else {
+      const imageInfo = await findCommonsImage(model);
+      const metadata = imageInfo?.extmetadata || {};
+      result = imageInfo?.thumburl
+        ? {
+            image: imageInfo.thumburl,
+            imageSourceUrl: imageInfo.descriptionurl || null,
+            imageCredit: stripMarkup(metadata.Artist?.value || metadata.Credit?.value) || null,
+            imageLicense: stripMarkup(metadata.LicenseShortName?.value) || null,
+          }
+        : { image: null };
+    }
+
+    memoryImageCache.set(cacheKey, { checkedAt: Date.now(), result });
+    return result;
+  }
+
   const [rows] = await pool.query(
     `SELECT make_id AS makeId,
             model_id AS id,
@@ -456,6 +546,48 @@ const getMotorImage = async (makeId, modelId) => {
 };
 
 const getMotors = async () => {
+  if (!pool) {
+    const cacheIsFresh =
+      memoryModels?.length > 0 &&
+      Date.now() - memorySyncedAt < CACHE_MAX_AGE_MS;
+    let stale = false;
+
+    if (!cacheIsFresh) {
+      if (!memorySyncPromise) {
+        memorySyncPromise = fetchModelsFromNhtsa()
+          .then((models) => {
+            memoryModels = models;
+            memorySyncedAt = Date.now();
+            return models;
+          })
+          .finally(() => {
+            memorySyncPromise = null;
+          });
+      }
+
+      try {
+        await memorySyncPromise;
+      } catch (error) {
+        if (!memoryModels?.length) throw error;
+        stale = true;
+        console.error("NHTSA sync failed; serving the in-memory motorcycle catalog.", error);
+      }
+    }
+
+    return {
+      motors: memoryModels
+        .filter(
+          (model) =>
+            !EXCLUDED_MOTOR_MODELS.has(
+              `${model.brand.trim().toUpperCase()}:${model.name.trim().toUpperCase()}`,
+            ),
+        )
+        .map(toMotorDto),
+      stale,
+      lastSyncedAt: memoryModels[0]?.syncedAt || null,
+    };
+  }
+
   let models = await getCachedModels();
   const latestSyncTime = models.reduce(
     (latest, model) => Math.max(latest, new Date(model.syncedAt).getTime()),
@@ -502,8 +634,11 @@ const server = createServer(async (request, response) => {
   const imageRoute = pathname.match(/^\/api\/motors\/(\d+)\/(\d+)\/image$/);
   try {
     if (request.method === "GET" && pathname === "/api/health") {
-      await pool.query("SELECT 1");
-      sendJson(response, 200, { status: "ok", database: "connected" });
+      if (pool) await pool.query("SELECT 1");
+      sendJson(response, 200, {
+        status: "ok",
+        database: pool ? "connected" : "not_configured",
+      });
       return;
     }
 
@@ -534,7 +669,7 @@ const server = createServer(async (request, response) => {
       sendJson(response, 500, {
         error: imageRoute
           ? "Foto motor gagal dimuat dari Wikimedia Commons."
-          : "Katalog gagal dimuat. Periksa koneksi backend dan database.",
+          : "Katalog gagal dimuat. Periksa koneksi sumber data.",
       });
     } else {
       response.statusCode = 500;
@@ -544,22 +679,26 @@ const server = createServer(async (request, response) => {
 });
 
 const startServer = async () => {
-  await pool.query("SELECT 1");
-  await createSchemaIfMissing();
+  if (pool) {
+    await pool.query("SELECT 1");
+    await createSchemaIfMissing();
+  }
   server.listen(PORT, "0.0.0.0", () => {
-    console.log(`MotoDeal berjalan di port ${PORT}`);
+    console.log(
+      `MotoDeal berjalan di port ${PORT} (${pool ? "MySQL enabled" : "NHTSA in-memory catalog"})`,
+    );
   });
 };
 
 startServer().catch(async (error) => {
-  console.error("Tidak dapat memulai MotoDeal API. Pastikan MySQL aktif dan schema sudah diimpor.", error);
-  await pool.end();
+  console.error("Tidak dapat memulai MotoDeal API.", error);
+  if (pool) await pool.end();
   process.exitCode = 1;
 });
 
 const shutdown = async () => {
   server.close();
-  await pool.end();
+  if (pool) await pool.end();
 };
 
 process.on("SIGINT", shutdown);
